@@ -77,7 +77,7 @@ make_app() {
 
 mkdir -p "$OUT"
 make_app "Freefall" FreefallApp Resources/Freefall-Info.plist Resources/Freefall.entitlements Resources/AppIcon.icns
-make_app "FixtureApp" FixtureApp Resources/FixtureApp-Info.plist Resources/FixtureApp.entitlements
+make_app "FixtureApp" FixtureApp Resources/FixtureApp-Info.plist Resources/FixtureApp.entitlements Resources/AppIcon.icns
 # Headless client next to the apps, same signature.
 cp "$BIN/freefall-client" "$OUT/freefall-client"
 if [ -n "$SIGN_ID" ]; then
