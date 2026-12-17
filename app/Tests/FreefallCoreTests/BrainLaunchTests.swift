@@ -8,6 +8,9 @@ import Testing
         #expect(BrainLaunch.spec(provider: "OpenRouter", model: "google/gemini-3.1-flash-lite") == "openrouter:google/gemini-3.1-flash-lite")
         #expect(BrainLaunch.spec(provider: "Anthropic", model: "  ") == "anthropic:claude-haiku-5-5")
         #expect(BrainLaunch.spec(provider: "Local", model: "llava") == "ollama:llava")
+        #expect(BrainLaunch.spec(provider: "Kiro", model: "") == "kiro:auto")
+        #expect(BrainLaunch.spec(provider: "Kiro", model: "gpt-5.6-luna") == "kiro:gpt-5.6-luna")
+        #expect(BrainLaunch.provider(named: "Kiro").keyAccount == nil)
         #expect(BrainLaunch.spec(provider: "Demo", model: "") == "fake:demo")
         #expect(BrainLaunch.spec(provider: "openai", model: "gpt-6-luna") == "openai:gpt-6-luna")
         #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
@@ -22,6 +25,7 @@ import Testing
         #expect(BrainLaunch.brainKeyAccounts(provider: "Anthropic", liveProvider: "openai-realtime:gpt-realtime")
             == ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
         #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: "gemini-live:x") == ["GEMINI_API_KEY", "OPENAI_API_KEY"])
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Kiro", liveProvider: "", includeOpenAI: false).isEmpty)
         #expect(!BrainLaunch.brainKeyAccounts(provider: "OpenAI", liveProvider: "openai:x").contains("OPENROUTER_API_KEY"))
     }
 

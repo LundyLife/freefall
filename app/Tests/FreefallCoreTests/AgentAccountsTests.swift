@@ -3,7 +3,7 @@ import Testing
 @testable import FreefallCore
 
 /// "Signed in on this Mac" with fake CLIs in a throwaway home folder. No real
-/// codex, claude or agy is ever run: only executables under that folder are trusted.
+/// kiro-cli, codex, claude or agy is ever run: only executables under that folder are trusted.
 @Suite struct AgentAccountsTests {
     let root: String
     let bin: String
@@ -42,6 +42,7 @@ import Testing
         try fake("claude", #"[ "$1 $2" = "auth status" ] || exit 9; echo '{"loggedIn": false, "authMethod": "none"}'"#)
         // agy missing: no file
         let found = detect()
+        #expect(found[.kiro] == .missing)
         #expect(found[.codex] == .signedIn)
         #expect(found[.claude] == .signedOut)
         #expect(found[.antigravity] == .missing)
@@ -49,17 +50,20 @@ import Testing
     }
 
     @Test func everyStatusCommandAndItsAnswer() throws {
+        try fake("kiro-cli", #"[ "$1 $2 $3" = "whoami --format json" ] && exit 0; exit 1"#)
         try fake("codex", #"echo "Logged in using an API key - sk-***"; exit 0"#)
         try fake("claude", #"[ "$1 $2" = "auth status" ] || exit 9; echo '{"loggedIn": true, "subscriptionType": "max"}'"#)
         try fake("agy", #"[ "$1 $2" = "login --status" ] && exit 0; exit 1"#)
         let found = detect()
+        #expect(found[.kiro] == .signedIn)
         #expect(found[.codex] == .apiKeyOnly)
         #expect(found[.claude] == .signedIn)
         #expect(found[.antigravity] == .signedIn)
-        #expect(AgentAccounts.signedIn(found) == [.claude, .antigravity])
+        #expect(AgentAccounts.signedIn(found) == [.kiro, .claude, .antigravity])
     }
 
     @Test func aHangingCLITimesOutAndDoesNotHoldUpTheOthers() throws {
+        try fake("kiro-cli", "exit 0")
         try fake("codex", "exec sleep 30")
         // A child that keeps the output pipe open after its parent is stopped.
         try fake("claude", "sleep 30 &\nwait")
@@ -67,6 +71,7 @@ import Testing
         let start = Date()
         let found = detect(timeout: 2)
         let took = Date().timeIntervalSince(start)
+        #expect(found[.kiro] == .signedIn)
         #expect(found[.codex] == .timedOut)
         #expect(found[.claude] == .timedOut)
         #expect(found[.antigravity] == .signedIn)
@@ -140,6 +145,8 @@ import Testing
     }
 
     @Test func classifyKeepsOnlyACategory() {
+        #expect(AgentCLI.kiro.classify(exitCode: 0, output: "{\"alias\":\"hidden\"}") == .signedIn)
+        #expect(AgentCLI.kiro.classify(exitCode: 2, output: "") == .signedOut)
         #expect(AgentCLI.codex.classify(exitCode: 0, output: "Logged in using ChatGPT") == .signedIn)
         #expect(AgentCLI.codex.classify(exitCode: 1, output: "Not logged in") == .signedOut)
         #expect(AgentCLI.claude.classify(exitCode: 0, output: "warning\n{\"loggedIn\": true}\n") == .signedIn)
@@ -150,6 +157,7 @@ import Testing
 
     @Test func claudeLeadsToAnAPIKeyNotItsPlan() {
         // Anthropic does not let other apps route requests through a Claude plan.
+        #expect(AgentCLI.kiro.route == .provider("Kiro"))
         #expect(AgentCLI.claude.route == .manual("Anthropic"))
         #expect(AgentCLI.codex.route == .provider(ChatGPTPlan.providerName))
         #expect(AgentCLI.antigravity.route == .manual("Gemini"))

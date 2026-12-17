@@ -58,6 +58,7 @@ def test_missing_cli(home, monkeypatch):
 
 def test_every_status_command(home, monkeypatch):
     monkeypatch.setattr(accounts.chatgpt, "_candidate_dirs", lambda h: [str(h / ".local/bin")])
+    fake(home, "kiro-cli", '[ "$1 $2 $3" = "whoami --format json" ] && exit 0; exit 1')
     fake(home, "codex", 'echo "Logged in using an API key - sk-***"')
     fake(
         home,
@@ -66,14 +67,20 @@ def test_every_status_command(home, monkeypatch):
     )
     fake(home, "agy", '[ "$1 $2" = "login --status" ] && exit 0; exit 1')
     found = detect(home)
-    assert found == {"codex": accounts.API_KEY_ONLY, "claude": accounts.SIGNED_IN, "antigravity": accounts.SIGNED_IN}
+    assert found == {
+        "kiro": accounts.SIGNED_IN,
+        "codex": accounts.API_KEY_ONLY,
+        "claude": accounts.SIGNED_IN,
+        "antigravity": accounts.SIGNED_IN,
+    }
     lines = accounts.summary(found)
     assert not any("max" in line or "sk-" in line for line in lines)  # only categories
-    assert "Anthropic API key" in lines[1]
+    assert "Anthropic API key" in lines[2]
 
 
 def test_a_hanging_cli_times_out_without_holding_up_the_others(home, monkeypatch):
     monkeypatch.setattr(accounts.chatgpt, "_candidate_dirs", lambda h: [str(h / ".local/bin")])
+    fake(home, "kiro-cli", "exit 0")
     fake(home, "codex", "exec sleep 30")
     fake(home, "claude", "sleep 30 &\nwait")  # leaves a child holding the pipe
     fake(home, "agy", "exit 0")
@@ -84,7 +91,12 @@ def test_a_hanging_cli_times_out_without_holding_up_the_others(home, monkeypatch
     start = time.monotonic()
     found = detect(home, timeout=timeout)
     took = time.monotonic() - start
-    assert found == {"codex": accounts.TIMED_OUT, "claude": accounts.TIMED_OUT, "antigravity": accounts.SIGNED_IN}
+    assert found == {
+        "kiro": accounts.SIGNED_IN,
+        "codex": accounts.TIMED_OUT,
+        "claude": accounts.TIMED_OUT,
+        "antigravity": accounts.SIGNED_IN,
+    }
     # In turn, the two hanging probes alone would take 2 x timeout.
     assert took < 2 * timeout - 1, f"probes ran in turn or waited past the deadline: {took:.1f}s"
 
@@ -117,12 +129,17 @@ def test_classify_keeps_a_category_only():
     assert claude(0, "not json") == accounts.UNKNOWN
     assert claude(0, '{"loggedIn": "yes"}') == accounts.UNKNOWN
     assert claude(1, '{"loggedIn": true}') == accounts.SIGNED_OUT
+    assert by_id("kiro").classify(0, '{"alias":"hidden"}') == accounts.SIGNED_IN
+    assert by_id("kiro").classify(2, "") == accounts.SIGNED_OUT
     assert by_id("codex").classify(1, "Not logged in") == accounts.SIGNED_OUT
     assert by_id("antigravity").classify(2, "") == accounts.SIGNED_OUT
 
 
 def test_doctor_lines_come_from_detect_only():
-    lines = agent_accounts_check(lambda: {"codex": accounts.SIGNED_IN, "claude": accounts.MISSING})
-    assert lines[0] == "ChatGPT (codex): signed in; use provider chatgpt: (no API key)"
-    assert lines[1] == "Claude (claude): not found"
-    assert lines[2] == "Antigravity (agy): not found"
+    lines = agent_accounts_check(
+        lambda: {"kiro": accounts.SIGNED_IN, "codex": accounts.SIGNED_IN, "claude": accounts.MISSING}
+    )
+    assert lines[0] == "Kiro (kiro-cli): signed in; use provider kiro: (no API key)"
+    assert lines[1] == "ChatGPT (codex): signed in; use provider chatgpt: (no API key)"
+    assert lines[2] == "Claude (claude): not found"
+    assert lines[3] == "Antigravity (agy): not found"

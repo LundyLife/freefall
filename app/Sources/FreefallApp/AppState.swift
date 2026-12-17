@@ -465,7 +465,15 @@ final class AppState: ObservableObject {
     /// The voice is set to stay on this Mac: the Whisper server or a speech
     /// model downloaded in Settings > Voice. Live, which streams the mic, stays off.
     var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
-    var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments }
+    var isKiroProvider: Bool { BrainLaunch.provider(named: provider).vendor == "kiro" }
+    /// Kiro uses Freefall's offline safety checker. OpenAI is needed only when
+    /// push to talk still uses its hosted speech-to-text.
+    var usesOpenAIKey: Bool { !isKiroProvider || !voiceKeptLocal }
+    var brainArguments: [String] {
+        var args = BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments
+        if isKiroProvider { args += ["--decider", "local"] }
+        return args
+    }
 
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
@@ -491,7 +499,8 @@ final class AppState: ObservableObject {
     /// safety check).
     func recipients(includeLive: Bool) -> [String] {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
-                              openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
+                              openAIKey: KeychainStore.has(account: "OPENAI_API_KEY") && usesOpenAIKey,
+                              localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal)
     }
 
@@ -575,9 +584,11 @@ final class AppState: ObservableObject {
 
     /// Keychain accounts handed to the brain we start, as environment variables
     /// of that process only: the selected provider's, the Live model's, and
-    /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
+    /// OpenAI's key only when hosted speech or safety still needs it.
+    /// Read only for our own brain.
     var keyAccountsForBrain: [String] {
-        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
+        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider),
+                                     includeOpenAI: usesOpenAIKey)
     }
 
     /// What to say when the app uses a brain it did not start.

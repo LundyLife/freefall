@@ -113,6 +113,7 @@ extension OnboardingView {
 
     func accountIcon(_ cli: AgentCLI) -> String {
         switch cli {
+        case .kiro: return "sparkles"
         case .codex: return "bubble.left.and.text.bubble.right.fill"
         case .claude: return "asterisk"
         case .antigravity: return "triangle.fill"

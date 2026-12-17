@@ -78,25 +78,31 @@ def stt_is_local(spec: str, cfg: Config) -> bool:
 
 
 def keep_local(cfg: Config) -> list[str]:
-    """A planner on this computer keeps every job on it (public #1220).
+    """Keep helper jobs local when the planner does not need them hosted.
 
     With Ollama, LM Studio, vLLM or another loopback server as the planner,
-    the default safety checker (an OpenAI model) and the default speech-to-text
-    (OpenAI) are not used just because a key for them is in the environment.
-    The safety check falls back to the offline 'local' checker, and push to
-    talk is off until a speech model on this computer is picked. A job the user
-    named (config file, FREEFALL_* variable or flag, `cfg.named`) keeps
-    what they named. Changes `cfg`; returns what it changed, in plain words.
+    the default safety checker and speech-to-text stay local. With Kiro as the
+    planner, the default safety checker stays local too: KAS already handles
+    planning, while Freefall's own gate remains the only action authority.
+    Speech keeps the user's setting because Kiro itself is hosted and does not
+    provide speech-to-text. A job the user named keeps what they named.
+    Changes ``cfg`` and returns plain notes describing those changes.
     """
-    if not is_local("provider", cfg.provider, cfg):
+    planner_local = is_local("provider", cfg.provider, cfg)
+    planner_vendor, _ = split_spec(cfg.provider)
+    kiro_planner = planner_vendor == "kiro"
+    if not planner_local and not kiro_planner:
         return []
     notes = []
     if "decider" not in cfg.named and not is_local("decider", cfg.decider, cfg):
+        reason = "uses KAS for planning" if kiro_planner else "runs on this computer"
         notes.append(
-            f"your model {cfg.provider} runs on this computer, so the safety check uses the offline 'local' "
+            f"your model {cfg.provider} {reason}, so the safety check uses the offline 'local' "
             f"checker instead of {cfg.decider} (set decider to choose a hosted one)"
         )
         cfg.decider = "local"
+    if kiro_planner:
+        return notes
     if "stt" not in cfg.named and not stt_is_local(cfg.stt, cfg):
         notes.append(
             f"your model {cfg.provider} runs on this computer, so push to talk does not send your voice to "

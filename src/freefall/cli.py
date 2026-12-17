@@ -75,6 +75,7 @@ def _key_vendor(spec: str) -> str | None:
         "whisper-local",
         "chatgpt",
         "codex",
+        "kiro",
         "parakeet",
         "canary",
         "whisper",
@@ -289,6 +290,8 @@ APP_PROVIDERS = {
     "vercel": "vercel",
     "vercel ai gateway": "vercel",
     "local": "ollama",
+    "chatgpt plan": "chatgpt",
+    "kiro": "kiro",
     "demo": "fake",
 }
 # Set by Freefall.app on the brain it starts: the key env var names it supplied
@@ -428,8 +431,9 @@ def doctor_fixes(
         )
     elif not usable:
         fixes.append(
-            "No model is reachable: no API key in the environment and no local server running. Pick one: "
-            "export OPENROUTER_API_KEY=... (one key, many models), start Ollama (ollama serve), or "
+            "No model is reachable: no API key, signed-in agent plan, or local server. Pick one: "
+            "export OPENROUTER_API_KEY=... (one key, many models), start Ollama (ollama serve), "
+            "use Kiro models: install Kiro CLI, run kiro-cli login, then --provider kiro:, or "
             "use your ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
             "Using the app instead? Paste the key in Freefall.app > Settings > Models; the app hands it "
             "only to the brain it starts, not to this terminal. To try it with no model at all: "
@@ -595,9 +599,42 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
     return line, fix
 
 
+def kiro_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | None]:
+    """(status line, fix or None) for Kiro models through Kiro CLI.
+
+    Runs only ``kiro-cli whoami --format json``. Its output is discarded: the
+    exit category is enough, and Freefall never opens the CLI's credential store.
+    """
+    from . import accounts
+    from .providers import kiro
+
+    executable = (find or kiro.find_kiro)(cfg)
+    selected = split_spec(cfg.provider)[0] == "kiro"
+    if not executable:
+        line = "Kiro CLI not found (optional: lets Freefall use Kiro models, provider kiro:)"
+        return line, kiro.INSTALL_HINT if selected else None
+    probe = next(c for c in accounts.CLIS if c.id == "kiro")
+    state = (status or (lambda _exe: accounts.check(probe)))(executable)
+    words = {
+        accounts.SIGNED_IN: "signed in",
+        accounts.SIGNED_OUT: "not signed in",
+        accounts.UNKNOWN: "sign-in state unknown",
+        accounts.TIMED_OUT: "sign-in check timed out",
+        accounts.MISSING: "not found",
+        accounts.API_KEY_ONLY: "signed in",
+    }[state]
+    line = f"Kiro CLI at {executable}, {words}" + ("; selected" if selected else "; use it with --provider kiro:")
+    fix = None
+    if selected and state != accounts.SIGNED_IN:
+        fix = f"Kiro is selected but Kiro CLI is {words}. {kiro.SIGN_IN_HINT}"
+    return line, fix
+
+
 def agent_accounts_check(detect=None) -> list[str]:
-    """`codex login status`, `claude auth status` and `agy login --status`, at
-    once, each with a deadline; categories only, no credential file opened."""
+    """Agent CLI status commands, at once, each with a deadline.
+
+    Categories only; no credential file is opened.
+    """
     from . import accounts
 
     return accounts.summary((detect or accounts.detect)())
@@ -676,6 +713,8 @@ def cmd_doctor(args) -> int:
     print(f"Voice (speech-to-text): {voice_line}")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print(f"ChatGPT plan: {plan_line}")
+    kiro_line, kiro_fix = kiro_plan_check(cfg)
+    print(f"Kiro models: {kiro_line}")
     print("Agent CLIs signed in on this Mac (their own status command only):")
     for line in agent_accounts_check():
         print(f"  {line}")
@@ -683,6 +722,8 @@ def cmd_doctor(args) -> int:
     up = _local_up(local)
     if "signed in with ChatGPT" in plan_line:
         up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
+    if "signed in" in kiro_line and "not signed in" not in kiro_line:
+        up.add("kiro")  # Kiro CLI owns the login; Freefall needs no model key
     fixes = doctor_fixes(perms, keys, up, cfg, _host_app(), selection)
     if failed_pings:
         fixes.append(f"Check the ping results above for {', '.join(failed_pings)}. Verify the model name and access.")
@@ -692,6 +733,8 @@ def cmd_doctor(args) -> int:
         fixes.append(voice_fix)
     if plan_fix:
         fixes.append(plan_fix)
+    if kiro_fix:
+        fixes.append(kiro_fix)
     for note in doctor_notes(cfg):
         print(f"\nNote: {note}")
     if not fixes:

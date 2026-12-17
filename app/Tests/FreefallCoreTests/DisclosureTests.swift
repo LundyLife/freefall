@@ -118,6 +118,18 @@ import Testing
                                                                           openAIKey: false)) == "Screen → OpenAI")
     }
 
+    @Test func kiroModelsNameKiroWithoutAnAPIKey() {
+        #expect(Disclosure.company(vendor: "kiro") == "Kiro")
+        #expect(Disclosure.recipients(provider: "Kiro", model: "gpt-5.6-luna",
+                                      liveProvider: nil, openAIKey: false) == ["Kiro"])
+        let text = Disclosure.firstRun(provider: "Kiro", model: "gpt-5.6-luna",
+                                       liveProvider: "gemini-live:gemini-4-live",
+                                       liveOn: false, openAIKey: false)
+        #expect(text.contains("to Kiro,"))
+        #expect(Disclosure.menuBarTitle(capture: .screen, targetApp: nil,
+                                        recipients: ["Kiro"]) == "Screen → Kiro")
+    }
+
     /// Picking DeepSeek (planner, and push to talk when no OpenAI key is
     /// saved) adds DeepSeek: nothing goes there until the user agrees to a
     /// disclosure that names it.

@@ -12,11 +12,12 @@ import Foundation
 /// category and thrown away (it can hold an email address or a masked key).
 /// The probes run at the same time, each with its own deadline.
 public enum AgentCLI: String, CaseIterable, Sendable {
-    case codex, claude, antigravity
+    case kiro, codex, claude, antigravity
 
     /// The executable's file name.
     public var binary: String {
         switch self {
+        case .kiro: return "kiro-cli"
         case .codex: return "codex"
         case .claude: return "claude"
         case .antigravity: return "agy"
@@ -26,6 +27,7 @@ public enum AgentCLI: String, CaseIterable, Sendable {
     /// The CLI's own sign-in check. Never a login, never an interactive prompt.
     public var statusArguments: [String] {
         switch self {
+        case .kiro: return ["whoami", "--format", "json"]
         case .codex: return ["login", "status"]
         case .claude: return ["auth", "status"]
         case .antigravity: return ["login", "--status"]
@@ -35,6 +37,7 @@ public enum AgentCLI: String, CaseIterable, Sendable {
     /// What the account is called on the card.
     public var accountName: String {
         switch self {
+        case .kiro: return "Kiro"
         case .codex: return "ChatGPT"
         case .claude: return "Claude"
         case .antigravity: return "Antigravity"
@@ -42,11 +45,18 @@ public enum AgentCLI: String, CaseIterable, Sendable {
     }
 
     /// An explicit path for this CLI (absolute; nothing else is tried).
-    public var explicitVariable: String? { self == .codex ? "FREEFALL_CODEX_BIN" : nil }
+    public var explicitVariable: String? {
+        switch self {
+        case .kiro: return "FREEFALL_KIRO_BIN"
+        case .codex: return "FREEFALL_CODEX_BIN"
+        default: return nil
+        }
+    }
 
     /// What the card's button does.
     public var route: AgentRoute {
         switch self {
+        case .kiro: return .provider("Kiro")
         case .codex: return .provider(ChatGPTPlan.providerName)
         // Anthropic's terms do not let other apps route requests through a
         // Claude Free, Pro, Max or Ultra plan, so a signed-in Claude Code
@@ -60,6 +70,7 @@ public enum AgentCLI: String, CaseIterable, Sendable {
     /// The card's one line under "Signed in on this Mac".
     public var cardLine: String {
         switch self {
+        case .kiro: return "Your Kiro models through Kiro CLI and KAS. No API key. Pick a local voice model to keep audio off OpenAI."
         case .codex: return "Your ChatGPT plan through the Codex CLI. No API key."
         case .claude: return "Anthropic lets only its own apps use a Claude plan. Add an Anthropic API key instead."
         case .antigravity: return "Freefall cannot use Antigravity yet. A Gemini API key works today."
@@ -69,6 +80,7 @@ public enum AgentCLI: String, CaseIterable, Sendable {
     /// The card's button.
     public var buttonTitle: String {
         switch self {
+        case .kiro: return "Use Kiro"
         case .codex: return "Use ChatGPT"
         case .claude: return "Add Anthropic key"
         case .antigravity: return "Add Gemini key"
@@ -78,6 +90,8 @@ public enum AgentCLI: String, CaseIterable, Sendable {
     /// Status output -> a category. The text itself is never kept.
     public func classify(exitCode: Int32, output: String) -> AgentAccount {
         switch self {
+        case .kiro:
+            return exitCode == 0 ? .signedIn : .signedOut
         case .codex:
             switch ChatGPTPlan.classify(exitCode: exitCode, output: output) {
             case .chatgpt: return .signedIn

@@ -53,6 +53,13 @@ def test_a_local_planner_keeps_the_safety_check_and_voice_local(env, provider):
     assert HOSTED_STT in cfg.kept_local[1]
 
 
+def test_kiro_planner_keeps_only_the_safety_check_local(env):
+    cfg = load_config(overrides={"provider": "kiro:claude-haiku-5.5"})
+    assert cfg.decider == "local"
+    assert cfg.stt == HOSTED_STT  # voice keeps its separate user choice
+    assert len(cfg.kept_local) == 1 and "uses KAS for planning" in cfg.kept_local[0]
+
+
 def test_a_hosted_planner_changes_nothing(env):
     cfg = load_config(overrides={"provider": "openrouter:google/gemini-3.1-flash-lite"})
     assert (cfg.decider, cfg.stt, cfg.kept_local) == (HOSTED_DECIDER, HOSTED_STT, [])

@@ -1,0 +1,536 @@
+"""Kiro provider: plan through the user's signed-in Kiro CLI and KAS.
+
+``kiro:<model>`` starts ``kiro-cli acp`` over stdio. The CLI owns its login;
+Freefall never reads or receives a credential. Each planner turn gets a fresh
+KAS session in an empty private folder, sends screenshots as in-memory ACP image
+blocks, accepts only streamed assistant text, and deletes the KAS session when
+the turn ends. Tool calls and permission requests fail closed: KAS plans and
+Freefall alone acts through its existing parser and safety gate.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import base64
+import json
+import os
+import signal
+from collections import deque
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable, Sequence
+
+from .. import __version__
+from . import chatgpt
+from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
+
+PROTOCOL_VERSION = 1  # KAS speaks the standard ACP v1 dialect.
+SESSION_DELETE = "_kiro/session/delete"
+TOOL_UPDATES = {"tool_call", "tool_call_update"}
+INSTALL_HINT = (
+    "Freefall could not find a trusted Kiro CLI. Install Kiro CLI yourself, run `kiro-cli login`, "
+    "or set kiro_bin / FREEFALL_KIRO_BIN to its absolute path."
+)
+SIGN_IN_HINT = "Run `kiro-cli login` in Terminal."
+
+PLANNER_PREAMBLE = """You are the planner inside Freefall, a voice-and-screen computer controller.
+Do not use tools, shell commands, files, web search, MCP servers, subagents, or browser tools.
+Reply with Freefall command lines only, one command per line, following the grammar below.
+Do not use Markdown or prose outside a final done command. Freefall validates every line through
+its own parser and safety gate before acting. If the request cannot be completed safely, reply:
+done "Could not complete the request safely"
+
+"""
+
+_ENV_KEEP = chatgpt._ENV_KEEP | {"KIRO_CLI_CLIENT_APPLICATION"}
+
+
+def find_kiro(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
+    """Absolute path to a trusted ``kiro-cli``, or None. Never installs it."""
+    if chatgpt.ownership_issue():
+        return None
+    env = os.environ if env is None else env
+    explicit = (getattr(config, "kiro_bin", "") or env.get("FREEFALL_KIRO_BIN") or "").strip()
+    if explicit:
+        path = os.path.expanduser(explicit)
+        return chatgpt.trusted_executable(path) if os.path.isabs(path) else None
+    seen: set[str] = set()
+    for folder in [*chatgpt._candidate_dirs(home or Path.home()), *chatgpt._path_dirs(env)]:
+        if folder in seen or not chatgpt._safe_owner(Path(folder)):
+            continue
+        seen.add(folder)
+        found = chatgpt.trusted_executable(os.path.join(folder, "kiro-cli"))
+        if found:
+            return found
+    return None
+
+
+def child_env(kiro: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
+    """Small Kiro CLI environment: login home and network settings, never API keys."""
+    source = os.environ if env is None else env
+    out = {k: v for k, v in source.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    folders = [
+        os.path.dirname(kiro),
+        os.path.dirname(os.path.realpath(kiro)),
+        *chatgpt._candidate_dirs(home or Path.home()),
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    path: list[str] = []
+    for folder in folders:
+        if folder not in path and os.path.isdir(folder) and chatgpt._safe_owner(Path(folder)):
+            path.append(folder)
+    out["PATH"] = os.pathsep.join(path)
+    out["KIRO_CLI_CLIENT_APPLICATION"] = "freefall"
+    return out
+
+
+def launch_argv(kiro: str) -> list[str]:
+    """The supported KAS ACP launch: Kiro owns auth, the workspace is untrusted."""
+    return [
+        kiro,
+        "acp",
+        "--agent-engine",
+        "v3",
+        "--auth-method",
+        "cli",
+        "--workspace-trust",
+        "untrusted",
+    ]
+
+
+class Transport:
+    async def send(self, msg: dict) -> None:
+        raise NotImplementedError
+
+    async def recv(self) -> dict | None:
+        raise NotImplementedError
+
+    async def close(self) -> None:
+        raise NotImplementedError
+
+    def stderr_tail(self) -> str:
+        return ""
+
+
+_LIVE_PIDS: set[int] = set()
+
+
+@atexit.register
+def _kill_leftovers() -> None:
+    for pid in list(_LIVE_PIDS):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+class ProcessTransport(Transport):
+    """Run Kiro CLI in its own process group and speak JSON-RPC on stdio."""
+
+    def __init__(self, argv: list[str], env: dict[str, str] | None = None):
+        self.argv = argv
+        self.env = child_env(argv[0]) if env is None else env
+        self.proc: asyncio.subprocess.Process | None = None
+        self._err: deque[str] = deque(maxlen=20)
+        self._err_task: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        try:
+            self.proc = await asyncio.create_subprocess_exec(
+                *self.argv,
+                cwd=str(Path.home()),
+                env=self.env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=32 * 1024 * 1024,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise ProviderError(f"could not start Kiro CLI ({exc.strerror or exc})") from exc
+        _LIVE_PIDS.add(self.proc.pid)
+        self._err_task = asyncio.create_task(self._drain_stderr())
+
+    async def _drain_stderr(self) -> None:
+        assert self.proc and self.proc.stderr
+        while line := await self.proc.stderr.readline():
+            self._err.append(line.decode("utf-8", "replace").rstrip())
+
+    def stderr_tail(self) -> str:
+        return " | ".join(list(self._err)[-3:])[-400:]
+
+    async def send(self, msg: dict) -> None:
+        if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
+            raise ProviderError("Kiro CLI is not running")
+        self.proc.stdin.write((json.dumps(msg, separators=(",", ":")) + "\n").encode())
+        try:
+            await self.proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise ProviderError("Kiro CLI closed its input") from exc
+
+    async def recv(self) -> dict | None:
+        assert self.proc and self.proc.stdout
+        while True:
+            try:
+                line = await self.proc.stdout.readline()
+            except (ValueError, asyncio.LimitOverrunError):
+                continue
+            if not line:
+                return None
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict):
+                return msg
+
+    async def close(self) -> None:
+        proc = self.proc
+        if proc is None:
+            return
+        if proc.returncode is None:
+            try:
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.close()
+                async with asyncio.timeout(2):
+                    await proc.wait()
+            except (TimeoutError, ProcessLookupError, OSError):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    await proc.wait()
+                except (ProcessLookupError, OSError):
+                    pass
+        _LIVE_PIDS.discard(proc.pid)
+        if self._err_task:
+            self._err_task.cancel()
+
+
+class KiroClient:
+    """Minimal ACP client: images and assistant text in, every tool denied."""
+
+    def __init__(self, transport: Transport):
+        self.t = transport
+        self._next = 0
+        self._pending: dict[Any, asyncio.Future] = {}
+        self._sessions: dict[str, asyncio.Queue] = {}
+        self._reader: asyncio.Task | None = None
+        self.closed = False
+        self.supports_images = False
+        self.loop = asyncio.get_running_loop()
+
+    async def start(self) -> None:
+        self._reader = asyncio.create_task(self._read_loop())
+        result = await self.request(
+            "initialize",
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "clientInfo": {"name": "freefall", "version": __version__},
+                "clientCapabilities": {
+                    "fs": {"readTextFile": False, "writeTextFile": False},
+                    "terminal": False,
+                },
+            },
+            timeout=30,
+        )
+        capabilities = result.get("agentCapabilities") if isinstance(result, dict) else None
+        prompt = capabilities.get("promptCapabilities") if isinstance(capabilities, dict) else None
+        self.supports_images = isinstance(prompt, dict) and prompt.get("image") is True
+        if not self.supports_images:
+            raise ProviderError("Kiro CLI did not advertise ACP image input, so Freefall refused to send the screen")
+
+    async def _read_loop(self) -> None:
+        try:
+            while (msg := await self.t.recv()) is not None:
+                if "method" in msg:
+                    await self._handle_method(msg)
+                elif "id" in msg:
+                    future = self._pending.pop(msg["id"], None)
+                    if future and not future.done():
+                        future.set_result(msg)
+        except ProviderError:
+            pass
+        finally:
+            self.closed = True
+            detail = self.t.stderr_tail()
+            gone = ProviderError("Kiro CLI stopped" + (f": {detail}" if detail else ""))
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(gone)
+            self._pending.clear()
+            for queue in self._sessions.values():
+                queue.put_nowait(None)
+
+    async def _handle_method(self, msg: dict) -> None:
+        method = msg.get("method")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        session_id = params.get("sessionId")
+        if method == "session/update" and isinstance(session_id, str):
+            queue = self._sessions.get(session_id)
+            if queue is not None:
+                queue.put_nowait(msg)
+            return
+        if "id" not in msg:
+            return
+        if method == "session/request_permission":
+            await self.reply(msg["id"], {"outcome": {"outcome": "cancelled"}})
+        else:
+            await self.reply(msg["id"], error={"code": -32601, "message": "not supported by Freefall"})
+
+    async def request(self, method: str, params: dict, timeout: float = 90) -> Any:
+        if self.closed:
+            raise ProviderError("Kiro CLI is not running")
+        self._next += 1
+        request_id = self._next
+        future = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        await self.t.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        try:
+            async with asyncio.timeout(timeout):
+                msg = await future
+        except TimeoutError as exc:
+            self._pending.pop(request_id, None)
+            raise ProviderError(f"Kiro CLI did not answer {method} in {timeout:.0f} s") from exc
+        if "error" in msg:
+            error = msg["error"] if isinstance(msg["error"], dict) else {}
+            words = str(error.get("message") or "error")[:200]
+            if "login" in words.lower() or "auth" in words.lower():
+                words += f". {SIGN_IN_HINT}"
+            raise ProviderError(f"Kiro {method} failed: {words}")
+        return msg.get("result")
+
+    async def notify(self, method: str, params: dict) -> None:
+        if not self.closed:
+            await self.t.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def reply(self, request_id: Any, result: Any = None, error: dict | None = None) -> None:
+        body: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id}
+        body.update({"error": error} if error is not None else {"result": result})
+        try:
+            await self.t.send(body)
+        except ProviderError:
+            pass
+
+    def subscribe(self, session_id: str) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue()
+        self._sessions[session_id] = queue
+        if self.closed:
+            queue.put_nowait(None)
+        return queue
+
+    def unsubscribe(self, session_id: str) -> None:
+        self._sessions.pop(session_id, None)
+
+    async def close(self) -> None:
+        self.closed = True
+        await self.t.close()
+        if self._reader:
+            self._reader.cancel()
+
+
+_CLIENTS: dict[tuple[str, ...], KiroClient] = {}
+_LOCKS: dict[tuple[str, ...], tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+
+
+async def shared_client(
+    argv: list[str], transport_factory: Callable[[list[str]], Transport] | None = None
+) -> KiroClient:
+    loop = asyncio.get_running_loop()
+    key = tuple(argv)
+    if key not in _LOCKS or _LOCKS[key][0] is not loop:
+        _LOCKS[key] = (loop, asyncio.Lock())
+    async with _LOCKS[key][1]:
+        client = _CLIENTS.get(key)
+        if client is not None and not client.closed and client.loop is loop:
+            return client
+        transport = transport_factory(argv) if transport_factory else ProcessTransport(argv)
+        if hasattr(transport, "start"):
+            await transport.start()
+        client = KiroClient(transport)
+        try:
+            await client.start()
+        except BaseException:
+            await client.close()
+            raise
+        _CLIENTS[key] = client
+        return client
+
+
+async def close_all() -> None:
+    for key, client in list(_CLIENTS.items()):
+        _CLIENTS.pop(key, None)
+        await client.close()
+    _LOCKS.clear()
+
+
+def _message_text(messages: Sequence[Message]) -> str:
+    system = "\n\n".join(m.content for m in messages if m.role == "system" and m.content)
+    conversation = [m for m in messages if m.role != "system" and m.content]
+    if len(conversation) == 1:
+        user = conversation[0].content
+    else:
+        user = "\n\n".join(f"[{m.role}]\n{m.content}" for m in conversation)
+    return PLANNER_PREAMBLE + system + "\n\n" + (user or "Look at the screen and choose the next commands.")
+
+
+def build_prompt(messages: Sequence[Message], images: Sequence[Frame]) -> list[dict[str, str]]:
+    """ACP prompt blocks. Screens stay in memory and are never written to disk."""
+    blocks: list[dict[str, str]] = [{"type": "text", "text": _message_text(messages)}]
+    blocks.extend(
+        {
+            "type": "image",
+            "data": base64.b64encode(frame.jpeg).decode("ascii"),
+            "mimeType": "image/jpeg",
+        }
+        for frame in images
+    )
+    return blocks
+
+
+def _text_from_update(msg: dict) -> tuple[str, str]:
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    update = params.get("update") if isinstance(params.get("update"), dict) else {}
+    kind = str(update.get("sessionUpdate") or "")
+    content = update.get("content") if isinstance(update.get("content"), dict) else {}
+    text = content.get("text") or update.get("text")
+    thinking = content.get("type") in ("thinking", "reasoning") or kind == "agent_thought_chunk"
+    return kind, "" if thinking or not isinstance(text, str) else text
+
+
+class KiroProvider:
+    """Plans with a selected Kiro model through KAS and the user's Kiro login."""
+
+    supports_images = True
+    supports_audio_in = False
+    coordinate_space = "pixels"
+
+    def __init__(
+        self,
+        model: str = "",
+        *,
+        kiro_bin: str | None = None,
+        workdir: str | None = None,
+        argv: list[str] | None = None,
+        transport_factory: Callable[[list[str]], Transport] | None = None,
+        turn_timeout_s: float = 90.0,
+    ):
+        self.model = "" if model in ("", "default", "auto") else model
+        self.name = f"kiro:{self.model or 'auto'}"
+        self.kiro_bin = kiro_bin
+        self.workdir = workdir
+        self._argv = argv
+        self._factory = transport_factory
+        self.turn_timeout_s = turn_timeout_s
+        self.timing = StreamTiming()
+
+    def _launch(self) -> list[str]:
+        if self._argv is None:
+            if not self.kiro_bin:
+                raise ProviderError(chatgpt.ownership_issue() or INSTALL_HINT)
+            self._argv = launch_argv(self.kiro_bin)
+        return self._argv
+
+    async def _client(self) -> KiroClient:
+        argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
+        client = await shared_client(argv, self._factory)
+        return client
+
+    async def warm(self) -> None:
+        """Start and verify Kiro ACP without creating a model session."""
+        await self._client()
+
+    async def _delete_session(self, client: KiroClient, session_id: str) -> None:
+        try:
+            await client.request(SESSION_DELETE, {"sessionId": session_id}, timeout=10)
+        except Exception:
+            await client.close()
+            raise
+
+    async def stream(
+        self,
+        messages: list[Message],
+        *,
+        images: Sequence[Frame] = (),
+        tools: Sequence[ToolSpec] = (),
+        max_tokens: int = 800,
+    ) -> AsyncIterator[str]:
+        del tools, max_tokens  # KAS receives no tools; Freefall keeps the output cap in its prompt.
+        self.timing = StreamTiming()
+        client = await self._client()
+        workdir = Path(self.workdir or Path.home() / ".freefall" / "kiro-workdir")
+        workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            workdir.chmod(0o700)
+        except OSError:
+            pass
+        session_id = ""
+        queue: asyncio.Queue | None = None
+        offset = 0
+        prompt_task: asyncio.Task | None = None
+        try:
+            created = await client.request(
+                "session/new",
+                {"cwd": str(workdir), "mcpServers": []},
+                timeout=30,
+            )
+            session_id = str((created or {}).get("sessionId") or "")
+            if not session_id:
+                raise ProviderError("Kiro CLI did not create a KAS session")
+            queue = client.subscribe(session_id)
+            if self.model:
+                await client.request(
+                    "session/set_config_option",
+                    {"sessionId": session_id, "configId": "model", "value": self.model},
+                    timeout=15,
+                )
+            prompt_task = asyncio.create_task(
+                client.request(
+                    "session/prompt",
+                    {"sessionId": session_id, "prompt": build_prompt(messages, images)},
+                    timeout=self.turn_timeout_s,
+                )
+            )
+            self.timing.mark_headers()
+            while not prompt_task.done():
+                try:
+                    async with asyncio.timeout(0.1):
+                        msg = await queue.get()
+                except TimeoutError:
+                    continue
+                if msg is None:
+                    raise ProviderError("Kiro CLI stopped during the planner turn")
+                kind, text = _text_from_update(msg)
+                if kind in TOOL_UPDATES:
+                    await client.notify("session/cancel", {"sessionId": session_id})
+                    raise ProviderError("KAS tried to use a tool; Freefall allows Kiro to plan only")
+                if kind == "agent_message_chunk" and text:
+                    self.timing.mark_token()
+                    yield Delta(text, offset)
+                    offset += len(text)
+            await prompt_task
+            self.timing.mark_done()
+            if offset == 0:
+                raise ProviderError("KAS returned no planner text")
+        except asyncio.CancelledError:
+            if session_id:
+                await client.notify("session/cancel", {"sessionId": session_id})
+            raise
+        finally:
+            if prompt_task and not prompt_task.done():
+                prompt_task.cancel()
+            if queue is not None:
+                client.unsubscribe(session_id)
+            if session_id and not client.closed:
+                await self._delete_session(client, session_id)
+
+
+def create(model: str, config) -> KiroProvider:
+    kiro = find_kiro(config)
+    workdir = str(Path(config.data_dir).expanduser() / "kiro-workdir")
+    return KiroProvider(
+        model,
+        kiro_bin=kiro,
+        workdir=workdir,
+    )
