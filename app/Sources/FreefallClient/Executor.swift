@@ -206,6 +206,10 @@ public final class Executor {
     /// falling back to key events (which would otherwise insert a duplicate copy).
     public var axTypeSettleTimeout: Double = 0.2
     var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
+    /// An app can appear just after NSWorkspace reports a successful open.
+    /// Poll briefly so the next Background key targets that new app.
+    public var openPIDPolls = 20
+    var openPIDSleep: (useconds_t) -> Void = { usleep($0) }
 
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
@@ -738,6 +742,19 @@ public final class Executor {
     /// Set by the session. Missing capture identity must never select a default browser.
     public var targetBrowser: () -> URL? = { nil }
     public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
+    /// Whether an app bundle is registered for both web schemes. Replaceable in tests.
+    public var handlesWebLinks: (URL) -> Bool = { bundle in
+        for scheme in ["https", "http"] {
+            guard let sample = URL(string: "\(scheme)://example.com"),
+                  NSWorkspace.shared.urlsForApplications(toOpen: sample).contains(where: {
+                      $0.standardizedFileURL == bundle.standardizedFileURL
+                  }) else { return false }
+        }
+        return true
+    }
+    /// The app most recently opened in Background mode. A following web link
+    /// stays there when that app is a registered browser.
+    private(set) var lastOpenedApp: URL?
 
     /// With a target app, `open` may only bring that app forward.
     func isTargetApp(_ path: String) -> Bool {
@@ -764,6 +781,9 @@ public final class Executor {
                     guard url.scheme?.lowercased() != "mailto", let app = targetBrowser() else {
                         return fail("off_target_app")
                     }
+                    browser = app
+                } else if mode == .background, url.scheme?.lowercased() != "mailto",
+                          let app = lastOpenedApp, handlesWebLinks(app) {
                     browser = app
                 }
                 target = .link(url: url, browser: browser)
@@ -792,6 +812,9 @@ public final class Executor {
         }
         let t = clock.now()
         if let err = performOpen(target, mode == .drive) { return fail(err) }
+        if mode == .background, case .app(let path) = target {
+            lastOpenedApp = URL(fileURLWithPath: path).standardizedFileURL
+        }
         // Background opens without bringing the app forward, so nothing says
         // where the next keys go: a `press cmd+l` straight after `open
         // "Safari"` came back as no_target_app, or went to the app used before.
@@ -800,15 +823,15 @@ public final class Executor {
         if mode == .background, held.isEmpty {
             switch target {
             case .app(let path):
-                if let pid = runningPID(path) { lastPID = pid }
+                if let pid = openedPID(path) { lastPID = pid }
             case .link(let url, let browser):
                 // A following key must not go to the app used before the link.
-                lastPID = (browser ?? defaultHandler(url)).flatMap { runningPID($0.path) }
+                lastPID = (browser ?? defaultHandler(url)).flatMap { openedPID($0.path) }
             case .folder: break
             }
         }
         var observed = ["open": kind]
-        if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
+        if mode == .drive, case .app(let path) = target, let pid = openedPID(path),
            let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
             observed["opened_app"] = app.localizedName
         }
@@ -843,10 +866,24 @@ public final class Executor {
         return ExecOutcome(ok: true, via: "clipboard", postedAt: t, observed: ["copied": "picture"])
     }
 
+    /// Wait briefly for a newly opened app to enter NSWorkspace's running list.
+    /// A successful open callback can arrive just before that list updates.
+    func openedPID(_ path: String) -> pid_t? {
+        let polls = max(1, openPIDPolls)
+        for attempt in 0..<polls {
+            if let pid = runningPID(path) { return pid }
+            if attempt + 1 < polls { openPIDSleep(50_000) }
+        }
+        return nil
+    }
+
     /// The running process for an app bundle path. Replaceable in tests.
     public var runningPID: (String) -> pid_t? = { path in
         let url = URL(fileURLWithPath: path).standardizedFileURL
-        return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url }?.processIdentifier
+        let bundleID = Bundle(url: url)?.bundleIdentifier
+        return NSWorkspace.shared.runningApplications.first {
+            $0.bundleURL?.standardizedFileURL == url || (bundleID != nil && $0.bundleIdentifier == bundleID)
+        }?.processIdentifier
     }
 
     // MARK: element commands (press #N, type #N "...", focus #N)

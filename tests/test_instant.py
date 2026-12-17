@@ -73,6 +73,8 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("type\thello", "type", dict(text="hello")),
         ("type\u00a0hello", "type", dict(text="hello")),
         ("open Safari", "open", dict(text="Safari")),
+        ("open up Safari", "open", dict(text="Safari")),
+        ("open up Safari.", "open", dict(text="Safari")),
         ("open\tSafari", "open", dict(text="Safari")),
         ("open\u00a0Safari", "open", dict(text="Safari")),
         ("open the Downloads folder", "open", dict(text="Downloads")),

@@ -11,6 +11,7 @@ import Testing
 
     func executor(_ mode: InputMode, target: String? = nil, opens: Opens) -> Executor {
         let e = Executor(mode: mode, targetApp: target)
+        e.openPIDPolls = 1
         e.resolveOpen = { name in
             switch name.lowercased() {
             case "safari": return .app(path: "/Applications/Safari.app")
@@ -51,6 +52,20 @@ import Testing
         e.runningPID = { $0 == "/Applications/Browser.app" ? 4242 : nil }
         #expect(e.execute(.open(target: "https://example.com"), mapping: nil).ok)
         #expect(e.lastPID == 4242 && opens.calls.first?.1 == false)
+    }
+
+    @Test func backgroundLinksStayInTheBrowserJustOpened() throws {
+        let opens = Opens()
+        let e = executor(.background, opens: opens)
+        let safari = URL(fileURLWithPath: "/Applications/Safari.app")
+        e.runningPID = { $0 == safari.path ? 4242 : nil }
+        e.handlesWebLinks = { $0.standardizedFileURL == safari.standardizedFileURL }
+        #expect(e.execute(.open(target: "Safari"), mapping: nil).ok)
+        let search = try #require(URL(string: "https://www.google.com/search?q=apple"))
+        #expect(e.execute(.open(target: search.absoluteString), mapping: nil).ok)
+        #expect(opens.calls.count == 2)
+        #expect(opens.calls[1].0 == .link(url: search, browser: safari))
+        #expect(opens.calls[1].1 == false)
     }
 
     @Test func privateLinksRequireTheBoundBrowser() throws {
@@ -150,6 +165,20 @@ import Testing
             other.runningPID = { _ in 4242 }
             #expect(other.execute(.open(target: "Safari"), mapping: nil).ok && other.lastPID == nil)
         }
+    }
+
+    @Test func backgroundOpenWaitsForTheNewAppProcess() {
+        let opens = Opens()
+        let e = executor(.background, opens: opens)
+        e.openPIDPolls = 3
+        e.openPIDSleep = { _ in }
+        var polls = 0
+        e.runningPID = { _ in
+            polls += 1
+            return polls == 3 ? 4242 : nil
+        }
+        #expect(e.execute(.open(target: "Safari"), mapping: nil).ok)
+        #expect(polls == 3 && e.lastPID == 4242 && e.targetPID(at: nil) == 4242)
     }
 
     /// Demo parity: "take a screenshot of just the board, now paste that under
