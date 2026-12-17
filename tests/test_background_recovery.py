@@ -83,6 +83,7 @@ def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkey
     assert 'use open "https://..." instead of address-bar keys' in context
     assert 'open "https://www.google.com/search?q=apple"' in context
     assert "never type the query into the page or press Return" in context
+    assert "finish with done; do not wait for loading or inspect the page" in context
     # The second turn was told what happened and what to do instead.
     feedback = seen[1][1]
     assert "press cmd+l did not run (no_target_app)" in feedback and 'open "App name"' in feedback

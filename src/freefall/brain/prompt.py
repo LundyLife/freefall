@@ -143,6 +143,7 @@ BACKGROUND_HINT = (
     "directly; do not click merely to choose the app. To visit or search the web, use open \"https://...\" "
     "instead of address-bar keys. For a web search, put the query in the URL, such as "
     "open \"https://www.google.com/search?q=apple\"; never type the query into the page or press Return. "
+    "After a web URL opens successfully, finish with done; do not wait for loading or inspect the page. "
     "When the user names a browser, open that browser first and the link stays there. "
     "System-wide shortcuts (Spotlight, the app switcher, Mission Control) do nothing: open or switch apps with "
     'open "Name".'
