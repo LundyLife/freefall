@@ -95,14 +95,15 @@ def test_child_environment_strips_model_keys(tmp_path, monkeypatch):
 def test_registry_needs_no_key_and_allows_default_model():
     assert _key_vendor("kiro:") is None
     provider = get_provider("kiro:", Config(kiro_bin="/missing/kiro-cli"))
-    assert provider.name == "kiro:auto" and provider.coordinate_space == "pixels"
+    assert provider.name == "kiro:claude-haiku-4.5" and provider.coordinate_space == "pixels"
+    assert get_provider("kiro:auto", Config()).name == "kiro:auto"
     assert get_provider("kiro:gpt-5.6-luna", Config()).name == "kiro:gpt-5.6-luna"
 
 
 def test_prompt_keeps_images_in_memory_and_names_the_planner_rules():
     blocks = kiro.build_prompt(MSGS, [FRAME])
-    assert blocks[0]["type"] == "text"
-    assert "SYSTEM PROMPT" in blocks[0]["text"] and "Do not use tools" in blocks[0]["text"]
+    assert blocks[0]["type"] == "text" and "SYSTEM PROMPT" in blocks[0]["text"]
+    assert "You have no tools" in kiro.AGENT_SPEC["prompt"] and kiro.AGENT_SPEC["tools"] == []
     assert blocks[1] == {"type": "image", "data": "/9hqcGVn", "mimeType": "image/jpeg"}
 
 
@@ -144,7 +145,7 @@ async def fake_kiro(t: MemoryTransport, on_prompt, *, images=True):
             await t.from_kiro.put({"jsonrpc": "2.0", "id": request_id, "result": {"agentCapabilities": capabilities}})
         elif method == "session/new":
             await t.from_kiro.put({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": "S"}})
-        elif method == "session/set_config_option":
+        elif method in ("session/set_mode", "session/set_config_option"):
             await t.from_kiro.put({"jsonrpc": "2.0", "id": request_id, "result": {}})
         elif method == "session/prompt":
             await on_prompt(t, msg)
@@ -199,9 +200,10 @@ def test_streams_only_agent_text_and_deletes_each_kas_session():
     chunks, transport = run_memory(on_prompt, consume)
     assert chunks == ["press cmd+t\n", 'done "opened"\n']
     methods = [msg.get("method") for msg in transport.sent]
-    assert methods[:4] == [
+    assert methods[:5] == [
         "initialize",
         "session/new",
+        "session/set_mode",
         "session/set_config_option",
         "session/prompt",
     ]
@@ -211,6 +213,10 @@ def test_streams_only_agent_text_and_deletes_each_kas_session():
     assert init["clientCapabilities"]["fs"] == {"readTextFile": False, "writeTextFile": False}
     created = transport.sent[1]["params"]
     assert Path(created["cwd"]).is_absolute() and created["mcpServers"] == []
+    agent = created["_meta"]["kiro"]["customAgents"][0]
+    assert agent["id"] == kiro.AGENT_ID and agent["tools"] == [] and agent["includeMcpJson"] is False
+    mode = next(msg for msg in transport.sent if msg.get("method") == "session/set_mode")
+    assert mode["params"] == {"sessionId": "S", "modeId": kiro.AGENT_ID}
 
 
 def test_prewarmed_session_is_reused_across_task_turns():

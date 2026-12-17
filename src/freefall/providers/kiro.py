@@ -27,6 +27,8 @@ from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 PROTOCOL_VERSION = 1  # KAS speaks the standard ACP v1 dialect.
 SESSION_DELETE = "_kiro/session/delete"
+AGENT_ID = "freefall-planner"
+DEFAULT_MODEL = "claude-haiku-4.5"
 TOOL_UPDATES = {"tool_call", "tool_call_update"}
 INSTALL_HINT = (
     "Freefall could not find a trusted Kiro CLI. Install Kiro CLI yourself, run `kiro-cli login`, "
@@ -34,14 +36,20 @@ INSTALL_HINT = (
 )
 SIGN_IN_HINT = "Run `kiro-cli login` in Terminal."
 
-PLANNER_PREAMBLE = """You are the planner inside Freefall, a voice-and-screen computer controller.
-Do not use tools, shell commands, files, web search, MCP servers, subagents, or browser tools.
-Reply with Freefall command lines only, one command per line, following the grammar below.
-Do not use Markdown or prose outside a final done command. Freefall validates every line through
-its own parser and safety gate before acting. If the request cannot be completed safely, reply:
-done "Could not complete the request safely"
-
+AGENT_PROMPT = """You are Freefall's planner for voice-and-screen computer control.
+You have no tools. Never request shell, file, web, browser, MCP, or subagent work.
+The user's prompt contains the full Freefall command grammar and current screen context.
+Reply with plain Freefall command lines only, one command per line. Do not use Markdown.
+Freefall validates every line through its parser and safety gate before acting.
 """
+
+AGENT_SPEC: dict[str, Any] = {
+    "id": AGENT_ID,
+    "description": "A tool-free planner that writes only Freefall command lines.",
+    "prompt": AGENT_PROMPT,
+    "tools": [],
+    "includeMcpJson": False,
+}
 
 _ENV_KEEP = chatgpt._ENV_KEEP | {"KIRO_CLI_CLIENT_APPLICATION"}
 
@@ -426,7 +434,7 @@ def _message_text(messages: Sequence[Message]) -> str:
         user = conversation[0].content
     else:
         user = "\n\n".join(f"[{m.role}]\n{m.content}" for m in conversation)
-    return PLANNER_PREAMBLE + system + "\n\n" + (user or "Look at the screen and choose the next commands.")
+    return system + "\n\n" + (user or "Look at the screen and choose the next commands.")
 
 
 def build_prompt(messages: Sequence[Message], images: Sequence[Frame]) -> list[dict[str, str]]:
@@ -470,7 +478,10 @@ class KiroProvider:
         transport_factory: Callable[[list[str]], Transport] | None = None,
         turn_timeout_s: float = 90.0,
     ):
-        self.model = "" if model in ("", "default", "auto") else model
+        if model in ("", "default"):
+            self.model = DEFAULT_MODEL
+        else:
+            self.model = "" if model == "auto" else model
         self.name = f"kiro:{self.model or 'auto'}"
         self.kiro_bin = kiro_bin
         self.workdir = workdir
@@ -510,7 +521,11 @@ class KiroProvider:
         try:
             created = await client.request(
                 "session/new",
-                {"cwd": str(workdir), "mcpServers": []},
+                {
+                    "cwd": str(workdir),
+                    "mcpServers": [],
+                    "_meta": {"kiro": {"customAgents": [dict(AGENT_SPEC)]}},
+                },
                 timeout=30,
             )
             session_id = str((created or {}).get("sessionId") or "")
@@ -519,6 +534,11 @@ class KiroProvider:
             queue = client.subscribe(session_id)
             handle = SessionHandle(client, session_id, queue, key)
             _SESSIONS[(id(client), session_id)] = handle
+            await client.request(
+                "session/set_mode",
+                {"sessionId": session_id, "modeId": AGENT_ID},
+                timeout=15,
+            )
             if self.model:
                 await client.request(
                     "session/set_config_option",

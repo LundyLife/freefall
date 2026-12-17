@@ -8,7 +8,7 @@ import Testing
         #expect(BrainLaunch.spec(provider: "OpenRouter", model: "google/gemini-3.1-flash-lite") == "openrouter:google/gemini-3.1-flash-lite")
         #expect(BrainLaunch.spec(provider: "Anthropic", model: "  ") == "anthropic:claude-haiku-5-5")
         #expect(BrainLaunch.spec(provider: "Local", model: "llava") == "ollama:llava")
-        #expect(BrainLaunch.spec(provider: "Kiro", model: "") == "kiro:auto")
+        #expect(BrainLaunch.spec(provider: "Kiro", model: "") == "kiro:claude-haiku-4.5")
         #expect(BrainLaunch.spec(provider: "Kiro", model: "gpt-5.6-luna") == "kiro:gpt-5.6-luna")
         #expect(BrainLaunch.provider(named: "Kiro").keyAccount == nil)
         #expect(BrainLaunch.spec(provider: "Demo", model: "") == "fake:demo")

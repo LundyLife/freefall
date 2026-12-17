@@ -56,7 +56,7 @@ public enum BrainLaunch {
         Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
                  defaultModel: "default", keyHint: "Uses your own Codex CLI (codex login), no API key"),
         Provider(name: "Kiro", vendor: "kiro", keyAccount: nil,
-                 defaultModel: "auto", keyHint: "Uses your signed-in Kiro CLI and KAS, no API key"),
+                 defaultModel: "claude-haiku-4.5", keyHint: "Uses your signed-in Kiro CLI and KAS, no API key"),
         Provider(name: "Demo", vendor: "fake", keyAccount: nil,
                  defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]
