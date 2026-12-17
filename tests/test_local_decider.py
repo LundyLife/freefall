@@ -70,6 +70,14 @@ def test_addressed_to_agent_follows_imperative_words():
     assert decide(q, text="nice weather today")[0].probability == 0.3
 
 
+def test_intent_complete_waits_for_unfinished_phrases():
+    q = Question("intent_complete", "predicate", "Can work start?")
+    for text in ("search for Jev", "open the second result", "please scroll down"):
+        assert decide(q, text=text)[0].probability == 0.85
+    for text in ("search for", "open the", "nice weather today"):
+        assert decide(q, text=text)[0].probability == 0.3
+
+
 def test_other_predicates_have_fixed_answers():
     replan = Question("needs_replan", "predicate", "Did the screen change?")
     other = Question("step_done", "predicate", "Is it done?")

@@ -472,6 +472,10 @@ class Brain:
         # when this changes while it types (Executor.user_event_count).
         self.takeovers = 0
         self.task_from_partial = False
+        self.voice_finalized = True  # false only while push-to-talk is still open
+        self.voice_finalized_event = asyncio.Event()
+        self.voice_finalized_event.set()
+        self._voice_revision = 0  # final speech changed the partial task text
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
@@ -559,9 +563,12 @@ class Brain:
     def add_utterance(self, text: str) -> None:
         """Final transcript. If the task started from a partial, upgrade it."""
         self.transcript.append(text)
+        self.voice_finalized = True
+        self.voice_finalized_event.set()
         if self.task_from_partial and getattr(self, "task", None):
             self.task_from_partial = False
             if text.strip() != self.task.strip():
+                self._voice_revision += 1
                 self.feedback.append(f"The user finished speaking; full request: {text!r}")
                 self.task = text
 
@@ -1304,6 +1311,22 @@ class Brain:
             self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
             self.print(f"  SKIPPED {cmd.raw}: repeated")
             self._log("repeat_skipped", line=cmd.raw)
+            self._finish_timing(timing)
+            return
+        if not self.voice_finalized and (cmd.verb == "done" or (cmd.verb == "task" and cmd.args.get("op") == "done")):
+            # The model may finish a useful first step while the user still
+            # speaks. Keep that work, but never let a partial transcript close
+            # the task before the final words can extend or correct it.
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            timing.extra["voice_deferred"] = True
+            self.confirmed.append(f"{cmd.as_written} (deferred: the user is still speaking)")
+            self.feedback.append("The user is still speaking; wait for the final transcript before finishing the task.")
+            self.print(f"  DEFERRED {cmd.raw}: waiting for final speech")
+            self._log("voice_done_deferred", line=cmd.raw)
             self._finish_timing(timing)
             return
         self._showed = True
@@ -2323,6 +2346,7 @@ class Brain:
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
+            voice_revision = self._voice_revision
             turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
@@ -2371,6 +2395,24 @@ class Brain:
                 break
             reread = False
             result.commands += n
+            if not self.voice_finalized:
+                self.print("partial request paused after its first plan; waiting for final speech")
+                self._log("voice_wait_final", turn=turn)
+                remaining = max(0.1, self.cfg.max_seconds - (self.clock.now() - start))
+                try:
+                    async with asyncio.timeout(remaining):
+                        await self.voice_finalized_event.wait()
+                except TimeoutError:
+                    result.status, result.error = "timeout", "waiting for the final voice transcript"
+                    break
+            if voice_revision != self._voice_revision:
+                # The model planned from a partial transcript. Its actions may
+                # be useful, but its done claim cannot finish the fuller request.
+                self.print("voice final changed the request; planning the completed request")
+                self._log("voice_replan", turn=turn, revision=self._voice_revision)
+                self._done_summary = None
+                if turn < self.cfg.max_turns:
+                    continue
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
@@ -2390,6 +2432,11 @@ class Brain:
                 self._log("asked", turn=turn, said=self.said[-1])
                 break
             if self._done_summary is not None:
+                if voice_revision != self._voice_revision and turn < self.cfg.max_turns:
+                    self.print("voice final arrived during verification; continuing the completed request")
+                    self._log("voice_replan", turn=turn, revision=self._voice_revision)
+                    self._done_summary = None
+                    continue
                 summary = self._done_summary
                 acted = self._last_mutating_cmd is not None
                 if (self.cfg.verify_done or acted) and await self._settle():

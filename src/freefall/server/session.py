@@ -21,6 +21,7 @@ from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
+from ..audio.voice import INTENT_COMPLETE
 from ..brain import BrainConfig
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
@@ -53,6 +54,8 @@ WARM_VENDORS = {"chatgpt", "codex", "kiro"}
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
+PARTIAL_MIN_AUDIO_S = 0.6
+PARTIAL_INTENT_THRESHOLD = 0.7
 
 
 class LiveStartError(ValueError):
@@ -271,9 +274,17 @@ class Session:
         self.fresh_after = None
         self.capture = None
         self.transcription = None
-        # Transcribes push to talk in the pause before the keys are released
-        # (audio/early.py); one per recording, handed to listen() at the end.
-        # It only transcribes: nothing is planned or run before the release.
+        # Kiro + local speech: transcribe snapshots while push to talk is held.
+        # One accepted complete partial starts the planner before key release;
+        # the final transcript then corrects that same Brain when needed.
+        self.partial_transcription = None
+        self.partial_last_t = 0.0
+        self.partial_generation = 0
+        self.partial_started = False
+        self.partial_text = ""
+        self.partial_brain = None
+        # Final-only fallback: transcribe in the pause before release. The Kiro
+        # partial path above replaces this to avoid duplicate model work.
         self.early = None
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
@@ -498,8 +509,13 @@ class Session:
                 self.drop_audio()
                 self.audio_overflow = True
                 return
+            if not self.audio:
+                self.begin_audio()
             self.audio.extend(payload)
-            self.feed_early(payload)
+            if self.preplans_voice():
+                self.feed_partial()
+            else:
+                self.feed_early(payload)
             return
         if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
@@ -557,9 +573,81 @@ class Session:
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
+    def preplans_voice(self) -> bool:
+        """Kiro plus local speech may begin planning before key release."""
+        return split_spec(self.cfg.provider)[0] == "kiro" and voice_stays_local(self.cfg)
+
+    def begin_audio(self) -> None:
+        """Reset the pre-release state for one new push-to-talk recording."""
+        self.partial_generation += 1
+        self.partial_last_t = 0.0
+        self.partial_started = False
+        self.partial_text = ""
+        self.partial_brain = None
+        task, self.partial_transcription = self.partial_transcription, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def feed_partial(self) -> None:
+        """Start one bounded local transcript snapshot when its interval arrives."""
+        if self.partial_started or self.turn_busy() or self.transcription and not self.transcription.done():
+            return
+        task = self.partial_transcription
+        if task is not None and not task.done():
+            return
+        if len(self.audio) < int(24000 * 2 * PARTIAL_MIN_AUDIO_S):
+            return
+        now = time.monotonic()
+        if self.partial_last_t and now - self.partial_last_t < self.cfg.partial_every_s:
+            return
+        self.partial_last_t = now
+        generation = self.partial_generation
+        snapshot = bytes(self.audio)
+        self.partial_transcription = asyncio.get_running_loop().create_task(
+            self.transcribe_partial(snapshot, generation)
+        )
+
+    async def transcribe_partial(self, pcm: bytes, generation: int) -> None:
+        """Start a Kiro task once one local partial sounds complete."""
+        current = asyncio.current_task()
+        try:
+            text = clean_transcript(await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000))
+            if generation != self.partial_generation or self.partial_started or self.turn_busy():
+                return
+            if len(text.split()) < 3 or text == self.partial_text:
+                return
+            self.partial_text = text
+            answers = await get_decider("local", self.cfg).decide([INTENT_COMPLETE], text=text)
+            probability = answers[0].probability if answers else None
+            if probability is None or probability < PARTIAL_INTENT_THRESHOLD:
+                return
+            self.partial_started = True
+            if self.telemetry:
+                self.telemetry.event("voice_partial", text=text, probability=probability)
+            try:
+                await self.start(text, user=True, partial=True)
+            except Exception:
+                self.partial_started = False
+                self.partial_brain = None
+                raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log(f"push to talk partial skipped: {type(exc).__name__}")
+        finally:
+            if self.partial_transcription is current:
+                self.partial_transcription = None
+
     def drop_audio(self):
-        """Discard the push to talk recording so far, and its early transcription."""
+        """Discard push-to-talk audio and every transcript derived from it."""
         self.audio.clear()
+        self.partial_generation += 1
+        task, self.partial_transcription = self.partial_transcription, None
+        if task is not None and not task.done():
+            task.cancel()
+        self.partial_started = False
+        self.partial_text = ""
+        self.partial_brain = None
         if self.early is not None:
             self.early.cancel()
             self.early = None
@@ -574,8 +662,10 @@ class Session:
                 return  # a bad setting or STT: transcribe at release as before
         self.early.feed(payload, self.audio)
 
-    async def listen(self, pcm, early=None):
+    async def listen(self, pcm, early=None, partial=None):
         try:
+            if partial is not None and not partial.done():
+                await asyncio.gather(partial, return_exceptions=True)
             failure = None
             text = None
             if early is not None:
@@ -600,6 +690,19 @@ class Session:
                 failure = "Heard stop. Could not stop the task."
                 await self.stop()
                 return
+            if self.partial_started:
+                brain = self.partial_brain or self.planning
+                if brain is not None and self.job is not None and not self.job.done():
+                    brain.add_utterance(text)
+                    if self.telemetry:
+                        self.telemetry.event("voice_final", text=text, upgraded=True)
+                    return
+                # The early task finished before the speaker did. Start only
+                # when the final request adds something, never repeat the same task.
+                if text.strip() == self.partial_text.strip():
+                    return
+                self.partial_started = False
+                self.partial_brain = None
             if not self.guard_tripped():
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
@@ -708,7 +811,8 @@ class Session:
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
+                partial = self.partial_transcription
+                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early, partial))
                 self.audio.clear()
             case "input.text.append":
                 self.request_pointer = _point(d.get("pointer"))
@@ -984,10 +1088,12 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0])
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
-        """user=True only for tasks the user started in the app (typed, spoken,
-        re-activated user task): their origin is "user" and the app may
-        remember them. Live delegation, MCP clients and model-added tasks are not."""
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, partial=False):
+        """Start one task.
+
+        ``partial=True`` means local push-to-talk speech became actionable
+        before release; its final transcript updates this same Brain.
+        """
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
@@ -1024,6 +1130,11 @@ class Session:
         except Exception:
             self.mode = previous
             raise
+        if partial:
+            b.task_from_partial = True
+            b.voice_finalized = False
+            b.voice_finalized_event.clear()
+            self.partial_brain = b
         t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)

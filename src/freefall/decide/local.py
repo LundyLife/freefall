@@ -49,6 +49,13 @@ IMPERATIVE = re.compile(
     r"can you|could you|please|help me|let'?s|freefall)\b",
     re.I,
 )
+# A partial request ending on one of these words is probably still being said.
+# Conservative: a false negative waits for release; a false positive may start
+# ordinary work early, but Freefall's safety gate still holds risky actions.
+INCOMPLETE_END = re.compile(
+    r"\b(and|or|then|to|with|for|from|in|on|at|into|using|the|a|an|my|your|that|this)\s*[,.!?]*$",
+    re.I,
+)
 
 
 # The same two lists in the languages the docs cover (es, fr, de, pt, ru with
@@ -214,6 +221,12 @@ def imperative(text: str) -> bool:
     return bool(IMPERATIVE.search(text) or IMPERATIVE_I18N.search(text) or IMPERATIVE_I18N_PLAIN.search(text))
 
 
+def intent_complete(text: str) -> bool:
+    """Whether a live partial sounds actionable without its next words."""
+    words = re.findall(r"\w+", normalize(text))
+    return len(words) >= 3 and imperative(text) and not INCOMPLETE_END.search(text)
+
+
 def risk_level(text: str, levels: int = 5) -> float:
     """0 .. levels-1."""
     top = levels - 1
@@ -237,6 +250,8 @@ class LocalDecider:
             if q.kind == "predicate":
                 if q.name == "addressed_to_agent":
                     a.probability = 0.85 if imperative(text) else 0.3
+                elif q.name == "intent_complete":
+                    a.probability = 0.85 if intent_complete(text) else 0.3
                 elif q.name == "needs_replan":
                     a.probability = 0.1
                 else:

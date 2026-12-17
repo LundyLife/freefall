@@ -281,6 +281,98 @@ def test_voice_pipeline_transcribes_the_final_during_the_hangover():
     assert len(stt.calls) == 1, stt.calls
 
 
+def test_kiro_local_voice_starts_planning_before_key_release(monkeypatch):
+    stt = CountingSTT(text="search for jev")
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+
+    class Planner:
+        name = "kiro:test"
+        supports_images = True
+        supports_audio_in = False
+        coordinate_space = "pixels"
+
+        async def stream(self, *args, **kwargs):
+            yield 'done "planned early"\n'
+
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **kw: Planner())
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.provider = "kiro:test"
+            s.cfg.stt = "parakeet:v3"
+            s.cfg.decider = "local"
+            s.cfg.partial_every_s = 0.01
+            seq = 1
+            audio = voiced(900)
+            for i in range(0, len(audio), 960):
+                await ws.send(HEADER.pack(2, 0, seq) + audio[i : i + 960])
+                seq += 1
+                await asyncio.sleep(0.01)
+            early_task = await until(ws, "task.updated", title="search for jev")
+            assert early_task["origin"] == "user"
+            assert s.partial_started and len(s.tasks.list()) == 1
+            # Releasing with the same final transcript updates that task and
+            # never creates a duplicate.
+            await send(ws, "input.audio.end")
+            await asyncio.sleep(0.1)
+            assert len(s.tasks.list()) == 1
+
+    asyncio.run(run())
+
+
+def test_final_voice_upgrades_the_running_partial_task(monkeypatch):
+    audio = voiced(1000)
+
+    class ProgressiveSTT:
+        name = "parakeet:v3"
+
+        async def transcribe(self, pcm, rate):
+            return "search for jev" if len(pcm) < len(audio) else "search for jev then open the second result"
+
+    release = asyncio.Event()
+
+    class Planner:
+        name = "kiro:test"
+        supports_images = True
+        supports_audio_in = False
+        coordinate_space = "pixels"
+
+        async def stream(self, *args, **kwargs):
+            await release.wait()
+            yield 'done "planned"\n'
+
+    stt = ProgressiveSTT()
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **kw: Planner())
+
+    async def run():
+        async with client() as (ws, s):
+            s.cfg.provider = "kiro:test"
+            s.cfg.stt = "parakeet:v3"
+            s.cfg.decider = "local"
+            s.cfg.partial_every_s = 0.01
+            seq = 1
+            for i in range(0, len(audio), 960):
+                await ws.send(HEADER.pack(2, 0, seq) + audio[i : i + 960])
+                seq += 1
+                await asyncio.sleep(0.01)
+            await until(ws, "task.updated", title="search for jev")
+            brain = s.partial_brain
+            assert brain is not None and brain.task_from_partial
+            await send(ws, "input.audio.end")
+            for _ in range(50):
+                if s.transcription is not None:
+                    break
+                await asyncio.sleep(0.01)
+            assert s.transcription is not None
+            await s.transcription
+            assert brain.task == "search for jev then open the second result"
+            assert not brain.task_from_partial
+            release.set()
+
+    asyncio.run(run())
+
+
 def test_nothing_is_planned_or_run_before_push_to_talk_is_released(monkeypatch):
     """The early transcript is ready while the talk keys are still held, but
     it only waits: no task, no plan, no command and no confirmation reaches
