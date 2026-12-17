@@ -17,6 +17,9 @@ import Testing
                                             "DEEPSEEK_API_KEY"])
         #expect(BrainLaunch.spec(provider: "DeepSeek", model: "") == "deepseek:deepseek-flash")
         #expect(BrainLaunch.provider(named: "Demo").keyAccount == nil)
+        #expect(BrainLaunch.plannerArguments(provider: "Kiro")
+            == ["--decider", "local", "--partial-every", "0.35"])
+        #expect(BrainLaunch.plannerArguments(provider: "OpenRouter").isEmpty)
     }
 
     @Test func brainGetsTheSelectedProvidersKeyNotEveryKey() {

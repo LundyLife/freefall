@@ -64,6 +64,13 @@ def test_integer_is_accepted_for_a_float_field(tmp_path):
     assert cfg.fps == 4.0 and isinstance(cfg.fps, float)
 
 
+def test_partial_transcript_interval_must_be_positive_and_finite(tmp_path):
+    for value in ("0", "-0.1", "inf"):
+        with pytest.raises(ConfigError, match="partial_every_s"):
+            load_config(write(tmp_path, f"partial_every_s = {value}\n"))
+    assert load_config(write(tmp_path, "partial_every_s = 0.35\n")).partial_every_s == 0.35
+
+
 def test_env_list_ignores_spaces_around_commas(tmp_path, monkeypatch):
     """A space after a comma is how people write lists. The second id was
     stored as " com.two", which never matches the real bundle id, so that

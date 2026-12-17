@@ -203,6 +203,15 @@ public enum BrainLaunch {
         providers.first { $0.name.lowercased() == name.lowercased() } ?? providers[0]
     }
 
+    /// Extra planner flags for the brain the app starts. Kiro already plans
+    /// through KAS, so Freefall keeps the safety check local and checks partial
+    /// speech more often to begin a clear request before push-to-talk ends.
+    public static func plannerArguments(provider name: String) -> [String] {
+        provider(named: name).vendor == "kiro"
+            ? ["--decider", "local", "--partial-every", "0.35"]
+            : []
+    }
+
     /// "OpenRouter" + "google/gemini-3.1-flash-lite" -> "openrouter:google/gemini-3.1-flash-lite".
     public static func spec(provider name: String, model: String) -> String {
         let p = provider(named: name)

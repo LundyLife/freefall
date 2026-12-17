@@ -540,6 +540,11 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    if not math.isfinite(cfg.partial_every_s) or cfg.partial_every_s <= 0:
+        raise ConfigError(
+            "partial_every_s must be a positive number "
+            "(check --partial-every, FREEFALL_PARTIAL_EVERY_S or the config file)"
+        )
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(

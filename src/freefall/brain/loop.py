@@ -2216,15 +2216,27 @@ class Brain:
         self.print(f"step_done p={p:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
         return p
 
+    async def _provider_lifecycle(self, name: str) -> None:
+        """Run an optional provider task hook, async or sync."""
+        hook = getattr(self.provider, name, None)
+        if hook is None:
+            return
+        result = hook()
+        if asyncio.iscoroutine(result):
+            await result
+
     # -------------------------------------------------------------------- run
     async def run(self, task: str) -> RunResult:
         """Run a task. Held keys and buttons are released however it ends,
         including a cancel (user stop, session closed) or an unexpected error.
         A run that acts holds the acting lock (safety/acting.py) throughout."""
         with self.acting():
+            failed = False
+            await self._provider_lifecycle("begin_task")
             try:
                 return await self._run(task)
             except BaseException:
+                failed = True
                 for w in self._watchers:
                     w.cancel()
                 self._watchers = []
@@ -2233,6 +2245,13 @@ class Brain:
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
                 raise
+            finally:
+                try:
+                    await self._provider_lifecycle("end_task")
+                except Exception as exc:
+                    if not failed:
+                        raise
+                    self.print(f"provider cleanup failed after task error: {type(exc).__name__}")
 
     def acting(self):
         """The acting lock when this brain posts real input (not Dry-run or

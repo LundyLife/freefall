@@ -471,7 +471,7 @@ final class AppState: ObservableObject {
     var usesOpenAIKey: Bool { !isKiroProvider || !voiceKeptLocal }
     var brainArguments: [String] {
         var args = BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments
-        if isKiroProvider { args += ["--decider", "local"] }
+        args += BrainLaunch.plannerArguments(provider: provider)
         return args
     }
 

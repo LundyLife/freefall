@@ -17,6 +17,7 @@ import json
 import os
 import signal
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
@@ -358,11 +359,64 @@ async def shared_client(
         return client
 
 
+@dataclass
+class SessionHandle:
+    client: KiroClient
+    session_id: str
+    queue: asyncio.Queue
+    pool_key: tuple[tuple[str, ...], str, str]
+
+
+_READY_SESSIONS: dict[tuple[tuple[str, ...], str, str], SessionHandle] = {}
+_SESSIONS: dict[tuple[int, str], SessionHandle] = {}
+_POOL_LOCKS: dict[tuple[tuple[str, ...], str, str], tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+_WARM_TASKS: set[asyncio.Task] = set()
+_CLOSING = False
+
+
+def _pool_lock(key: tuple[tuple[str, ...], str, str]) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    if key not in _POOL_LOCKS or _POOL_LOCKS[key][0] is not loop:
+        _POOL_LOCKS[key] = (loop, asyncio.Lock())
+    return _POOL_LOCKS[key][1]
+
+
+async def _delete_handle(handle: SessionHandle) -> None:
+    _READY_SESSIONS.pop(handle.pool_key, None)
+    _SESSIONS.pop((id(handle.client), handle.session_id), None)
+    handle.client.unsubscribe(handle.session_id)
+    if handle.client.closed:
+        return
+    try:
+        await handle.client.request(SESSION_DELETE, {"sessionId": handle.session_id}, timeout=10)
+    except Exception:
+        await handle.client.close()
+        raise
+
+
 async def close_all() -> None:
+    """Delete every disposable KAS session, then stop each Kiro CLI process."""
+    global _CLOSING
+    _CLOSING = True
+    tasks = list(_WARM_TASKS)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _WARM_TASKS.clear()
+    for handle in list(_SESSIONS.values()):
+        try:
+            await _delete_handle(handle)
+        except Exception:
+            pass
+    _READY_SESSIONS.clear()
+    _SESSIONS.clear()
     for key, client in list(_CLIENTS.items()):
         _CLIENTS.pop(key, None)
         await client.close()
     _LOCKS.clear()
+    _POOL_LOCKS.clear()
+    _CLOSING = False
 
 
 def _message_text(messages: Sequence[Message]) -> str:
@@ -424,6 +478,8 @@ class KiroProvider:
         self._factory = transport_factory
         self.turn_timeout_s = turn_timeout_s
         self.timing = StreamTiming()
+        self._session: SessionHandle | None = None
+        self._in_task = False
 
     def _launch(self) -> list[str]:
         if self._argv is None:
@@ -437,16 +493,91 @@ class KiroProvider:
         client = await shared_client(argv, self._factory)
         return client
 
-    async def warm(self) -> None:
-        """Start and verify Kiro ACP without creating a model session."""
-        await self._client()
-
-    async def _delete_session(self, client: KiroClient, session_id: str) -> None:
+    async def _resources(self) -> tuple[KiroClient, Path, tuple[tuple[str, ...], str, str]]:
+        argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
+        client = await shared_client(argv, self._factory)
+        workdir = Path(self.workdir or Path.home() / ".freefall" / "kiro-workdir")
+        workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
-            await client.request(SESSION_DELETE, {"sessionId": session_id}, timeout=10)
-        except Exception:
-            await client.close()
+            workdir.chmod(0o700)
+        except OSError:
+            pass
+        return client, workdir, (tuple(argv), self.model, str(workdir))
+
+    async def _new_session(self) -> SessionHandle:
+        client, workdir, key = await self._resources()
+        session_id = ""
+        try:
+            created = await client.request(
+                "session/new",
+                {"cwd": str(workdir), "mcpServers": []},
+                timeout=30,
+            )
+            session_id = str((created or {}).get("sessionId") or "")
+            if not session_id:
+                raise ProviderError("Kiro CLI did not create a KAS session")
+            queue = client.subscribe(session_id)
+            handle = SessionHandle(client, session_id, queue, key)
+            _SESSIONS[(id(client), session_id)] = handle
+            if self.model:
+                await client.request(
+                    "session/set_config_option",
+                    {"sessionId": session_id, "configId": "model", "value": self.model},
+                    timeout=15,
+                )
+            return handle
+        except BaseException:
+            if session_id:
+                handle = _SESSIONS.get((id(client), session_id))
+                if handle is not None:
+                    try:
+                        await _delete_handle(handle)
+                    except Exception:
+                        pass
             raise
+
+    async def warm(self) -> None:
+        """Start Kiro ACP and hold one empty KAS session for the next task."""
+        _client, _workdir, key = await self._resources()
+        async with _pool_lock(key):
+            ready = _READY_SESSIONS.get(key)
+            if ready is not None and not ready.client.closed:
+                return
+            if ready is not None:
+                _READY_SESSIONS.pop(key, None)
+            _READY_SESSIONS[key] = await self._new_session()
+
+    async def begin_task(self) -> None:
+        """Claim a prewarmed session. Later planner turns reuse this session."""
+        if self._session is not None:
+            self._in_task = True
+            return
+        _client, _workdir, key = await self._resources()
+        async with _pool_lock(key):
+            handle = _READY_SESSIONS.pop(key, None)
+            if handle is None or handle.client.closed:
+                handle = await self._new_session()
+            self._session = handle
+        self._in_task = True
+
+    async def _replenish(self) -> None:
+        try:
+            await self.warm()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass  # the next task reports a cold-start failure in plain words
+
+    async def end_task(self, *, replenish: bool = True) -> None:
+        """Delete the task's KAS session, then prewarm an empty replacement."""
+        handle, self._session = self._session, None
+        self._in_task = False
+        if handle is not None:
+            await _delete_handle(handle)
+        if replenish and not _CLOSING:
+            task = asyncio.create_task(self._replenish())
+            _WARM_TASKS.add(task)
+            task.add_done_callback(_WARM_TASKS.discard)
 
     async def stream(
         self,
@@ -458,33 +589,16 @@ class KiroProvider:
     ) -> AsyncIterator[str]:
         del tools, max_tokens  # KAS receives no tools; Freefall keeps the output cap in its prompt.
         self.timing = StreamTiming()
-        client = await self._client()
-        workdir = Path(self.workdir or Path.home() / ".freefall" / "kiro-workdir")
-        workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            workdir.chmod(0o700)
-        except OSError:
-            pass
-        session_id = ""
-        queue: asyncio.Queue | None = None
+        standalone = self._session is None
+        if standalone:
+            await self.begin_task()
+        handle = self._session
+        if handle is None:  # defensive: begin_task either sets one or raises
+            raise ProviderError("KAS session is unavailable")
+        client, session_id, queue = handle.client, handle.session_id, handle.queue
         offset = 0
         prompt_task: asyncio.Task | None = None
         try:
-            created = await client.request(
-                "session/new",
-                {"cwd": str(workdir), "mcpServers": []},
-                timeout=30,
-            )
-            session_id = str((created or {}).get("sessionId") or "")
-            if not session_id:
-                raise ProviderError("Kiro CLI did not create a KAS session")
-            queue = client.subscribe(session_id)
-            if self.model:
-                await client.request(
-                    "session/set_config_option",
-                    {"sessionId": session_id, "configId": "model", "value": self.model},
-                    timeout=15,
-                )
             prompt_task = asyncio.create_task(
                 client.request(
                     "session/prompt",
@@ -520,10 +634,8 @@ class KiroProvider:
         finally:
             if prompt_task and not prompt_task.done():
                 prompt_task.cancel()
-            if queue is not None:
-                client.unsubscribe(session_id)
-            if session_id and not client.closed:
-                await self._delete_session(client, session_id)
+            if standalone:
+                await self.end_task(replenish=False)
 
 
 def create(model: str, config) -> KiroProvider:

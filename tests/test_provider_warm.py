@@ -160,6 +160,39 @@ def test_closing_the_session_mid_start_leaves_no_app_server(codex):
     assert asyncio.run(go()) == {}
 
 
+def test_provider_task_lifecycle_wraps_every_planner_run(monkeypatch):
+    events = []
+
+    class LifecycleProvider:
+        name = "kiro:test"
+        supports_images = True
+        supports_audio_in = False
+        coordinate_space = "pixels"
+
+        async def warm(self):
+            events.append("warm")
+
+        async def begin_task(self):
+            events.append("begin")
+
+        async def end_task(self):
+            events.append("end")
+
+        async def stream(self, messages, **kwargs):
+            yield 'done "ok"\n'
+
+    monkeypatch.setattr(session_mod, "get_provider", lambda *args, **kwargs: LifecycleProvider())
+
+    async def work(ws, s):
+        assert s.warming is not None
+        await s.warming
+        return await run_task(ws, text="finish the test")
+
+    first, state = asyncio.run(session(Hub(Config(provider="kiro:test", decider="fake")), work))
+    assert first is not None and state == "done"
+    assert events == ["warm", "begin", "end"]
+
+
 def test_other_planners_start_nothing(monkeypatch):
     built = []
     monkeypatch.setattr(session_mod, "get_provider", lambda *a, **k: built.append(a) or None)

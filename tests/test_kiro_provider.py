@@ -213,6 +213,36 @@ def test_streams_only_agent_text_and_deletes_each_kas_session():
     assert Path(created["cwd"]).is_absolute() and created["mcpServers"] == []
 
 
+def test_prewarmed_session_is_reused_across_task_turns():
+    async def on_prompt(t, msg):
+        await t.from_kiro.put(update("agent_message_chunk", content={"type": "text", "text": 'done "ok"\n'}))
+
+    async def go(workdir):
+        transport = MemoryTransport()
+        peer = asyncio.create_task(fake_kiro(transport, on_prompt))
+        factory = lambda argv: transport  # noqa: E731
+        warm = kiro.KiroProvider("gpt-5.6-luna", argv=["kiro-cli", "acp"], transport_factory=factory, workdir=workdir)
+        task = kiro.KiroProvider("gpt-5.6-luna", argv=["kiro-cli", "acp"], transport_factory=factory, workdir=workdir)
+        try:
+            await warm.warm()
+            await task.begin_task()
+            first = "".join([chunk async for chunk in task.stream(MSGS, images=[FRAME])])
+            second = "".join([chunk async for chunk in task.stream(MSGS, images=[FRAME])])
+            await task.end_task(replenish=False)
+            return first, second, transport
+        finally:
+            peer.cancel()
+            await kiro.close_all()
+
+    with TemporaryDirectory() as workdir:
+        first, second, transport = asyncio.run(go(workdir))
+    assert first == second == 'done "ok"\n'
+    methods = [msg.get("method") for msg in transport.sent]
+    assert methods.count("session/new") == 1
+    assert methods.count("session/prompt") == 2
+    assert methods.count(kiro.SESSION_DELETE) == 1
+
+
 def test_tool_call_fails_closed_cancels_and_deletes():
     async def on_prompt(t, msg):
         await t.from_kiro.put(update("tool_call", toolCallId="T", title="Run shell"))
